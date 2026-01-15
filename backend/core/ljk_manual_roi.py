@@ -175,18 +175,18 @@ def find_answer_bubbles_manual_roi(image_path, roi):
     
     print(f"Area jawaban (ROI): {answer_region.shape} - {roi['width']}x{roi['height']} pixels")
     
-    # Apply preprocessing
-    blurred = cv2.GaussianBlur(answer_region, (5, 5), 0)
+    # Apply preprocessing - lebih kuat untuk foto HP
+    blurred = cv2.GaussianBlur(answer_region, (7, 7), 0)
     
-    # Gunakan adaptive threshold
+    # Gunakan adaptive threshold dengan parameter lebih agresif
     thresh = cv2.adaptiveThreshold(blurred, 255,
                                     cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                    cv2.THRESH_BINARY_INV, 11, 2)
+                                    cv2.THRESH_BINARY_INV, 15, 5)
     
-    # Morphological operations - DIMATIKAN untuk menghindari kehilangan bubble kecil
-    # kernel = np.ones((2, 2), np.uint8)
-    # thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
-    # thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+    # Morphological operations untuk cleanup noise dari foto HP
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
     
     # Save debug images
     output_dir = "debug_output"
@@ -209,18 +209,32 @@ def find_answer_bubbles_manual_roi(image_path, roi):
     
     print(f"Total contours ditemukan: {len(cnts)}")
     
-    # Filter bubble
+    # Filter bubble - parameter lebih toleran untuk foto HP
     bubbles = []
+    debug_contours = []  # Untuk debugging
     
     for c in cnts:
         (x, y, w, h) = cv2.boundingRect(c)
         ar = w / float(h)
         area = cv2.contourArea(c)
         
-        # Filter berdasarkan ukuran dan aspect ratio
-        # Updated to support larger bubbles (35-50 pixels for high-res scans)
-        if (35 <= w <= 50 and 35 <= h <= 50 and 
-            0.70 <= ar <= 1.30 and area >= 1000):
+        # Hitung circularity untuk filter lebih baik
+        perimeter = cv2.arcLength(c, True)
+        circularity = 0
+        if perimeter > 0:
+            circularity = 4 * np.pi * area / (perimeter ** 2)
+        
+        # Simpan info untuk debug
+        debug_contours.append({
+            'w': w, 'h': h, 'area': area, 'ar': ar, 'circ': circularity
+        })
+        
+        # Filter berdasarkan ukuran dan aspect ratio - LEBIH TOLERAN
+        # Rentang ukuran lebih lebar untuk berbagai resolusi foto
+        if (20 <= w <= 80 and 20 <= h <= 80 and  # Ukuran lebih fleksibel
+            0.60 <= ar <= 1.50 and  # Aspect ratio lebih toleran
+            area >= 300 and  # Area minimum lebih rendah
+            circularity >= 0.50):  # Circularity untuk filter non-bubble
             # Adjust koordinat ke gambar asli
             bubbles.append({
                 'contour': c,
@@ -233,6 +247,12 @@ def find_answer_bubbles_manual_roi(image_path, roi):
                 'area': area,
                 'ar': ar
             })
+    
+    # Print debug info untuk 10 contour pertama
+    if len(debug_contours) > 0:
+        print("\n📊 Sample contours (first 10):")
+        for i, dc in enumerate(debug_contours[:10]):
+            print(f"  #{i+1}: w={dc['w']}, h={dc['h']}, area={dc['area']:.0f}, ar={dc['ar']:.2f}, circ={dc['circ']:.2f}")
     
     print(f"Bubble terdeteksi setelah filter: {len(bubbles)}")
     
@@ -256,62 +276,80 @@ def find_answer_bubbles_manual_roi(image_path, roi):
 def organize_bubbles_into_columns(bubbles):
     """
     Mengorganisir bubble menjadi kolom (vertikal)
-    Layout LJK: 6 kolom x 30 baris
-    - Kolom 1: Soal 1-30 (atas ke bawah)
-    - Kolom 2: Soal 31-60 (atas ke bawah)
-    - Kolom 3: Soal 61-90 (atas ke bawah)
-    - dst sampai kolom 6
+    Layout LJK: 3 kolom soal x 20 baris
+    - Kolom 1: Soal 1-20 (5 bubble per soal: A,B,C,D,E)
+    - Kolom 2: Soal 21-40 (5 bubble per soal: A,B,C,D,E)
+    - Kolom 3: Soal 41-60 (5 bubble per soal: A,B,C,D,E)
     
-    Strategi Sederhana: K-Means clustering pada posisi X untuk identifikasi kolom
+    Strategi: Deteksi gap besar antar kolom soal
     """
     if not bubbles:
         return []
     
-    # Ambil posisi X semua bubble
-    x_positions = [b['x'] for b in bubbles]
+    # Ambil posisi X semua bubble dan sort
+    x_positions = sorted([b['x'] for b in bubbles])
     
-    # Sort unique X positions dan group dengan histogram
-    x_sorted = sorted(set(x_positions))
+    # Deteksi gap besar (antar kolom soal)
+    # Gap kecil = antar pilihan (A-B-C-D-E) dalam 1 soal
+    # Gap besar = antar kolom soal yang berbeda
+    gaps = []
+    for i in range(1, len(x_positions)):
+        gap = x_positions[i] - x_positions[i-1]
+        if gap > 0:  # Skip duplicate positions
+            gaps.append({
+                'index': i,
+                'gap': gap,
+                'x_before': x_positions[i-1],
+                'x_after': x_positions[i]
+            })
     
-    # Deteksi 6 kolom berdasarkan clustering posisi X
-    # Setiap kolom punya 5 posisi X yang berdekatan (untuk A, B, C, D, E)
+    # Sort gaps berdasarkan ukuran
+    gaps.sort(key=lambda g: g['gap'], reverse=True)
     
-    # Buat histogram untuk menemukan pusat kolom
-    from collections import Counter
-    x_counter = Counter(x_positions)
+    # Ambil 2-3 gap terbesar sebagai pemisah kolom
+    # (untuk 3 kolom soal, perlu 2 pemisah)
+    num_major_columns = 3  # Expected number of major columns
+    num_separators = num_major_columns - 1
     
-    # Group posisi X yang berdekatan (dalam 1 kolom)
-    col_centers = []
-    temp_group = []
-    threshold = 100  # Jarak maksimal dalam 1 kolom (pixel)
+    if len(gaps) >= num_separators:
+        major_gaps = sorted(gaps[:num_separators], key=lambda g: g['x_after'])
+        print(f"\n🔍 Gap detection:")
+        for i, g in enumerate(major_gaps):
+            print(f"  Gap #{i+1}: {g['gap']}px at x={g['x_after']}")
+        
+        # Buat range untuk setiap kolom major
+        col_ranges = []
+        prev_x = min(x_positions)
+        
+        for gap in major_gaps:
+            col_ranges.append((prev_x, gap['x_before']))
+            prev_x = gap['x_after']
+        
+        # Tambah kolom terakhir
+        col_ranges.append((prev_x, max(x_positions)))
+        
+        print(f"\n📊 Kolom major ranges:")
+        for i, (x_start, x_end) in enumerate(col_ranges):
+            print(f"  Kolom {i+1}: x={x_start} to {x_end}")
+    else:
+        # Fallback: jika gap detection gagal, gunakan 1 kolom saja
+        print("⚠️  Gap detection failed, using single column")
+        col_ranges = [(min(x_positions), max(x_positions))]
     
-    for x in x_sorted:
-        if not temp_group or x - temp_group[-1] < threshold:
-            temp_group.append(x)
-        else:
-            # Hitung pusat kolom
-            if temp_group:
-                center = sum(temp_group) / len(temp_group)
-                col_centers.append(center)
-            temp_group = [x]
-    
-    if temp_group:
-        center = sum(temp_group) / len(temp_group)
-        col_centers.append(center)
-    
-    print(f"Pusat kolom terdeteksi: {len(col_centers)} kolom")
-    print(f"Posisi X pusat: {[int(c) for c in col_centers]}")
-    
-    # Assign bubble ke kolom terdekat
-    column_bubbles = [[] for _ in range(len(col_centers))]
+    # Assign bubbles ke kolom berdasarkan range
+    column_bubbles = [[] for _ in col_ranges]
     
     for bubble in bubbles:
-        # Cari kolom terdekat
-        distances = [abs(bubble['x'] - center) for center in col_centers]
-        col_idx = distances.index(min(distances))
-        
-        if col_idx < len(column_bubbles):
-            column_bubbles[col_idx].append(bubble)
+        for col_idx, (x_start, x_end) in enumerate(col_ranges):
+            if x_start <= bubble['x'] <= x_end:
+                column_bubbles[col_idx].append(bubble)
+                break
+    
+    print(f"\n✓ Deteksi kolom selesai: {len(col_ranges)} kolom")
+    for i, col in enumerate(column_bubbles):
+        if col:
+            x_vals = [b['x'] for b in col]
+            print(f"  Kolom {i+1}: {len(col)} bubbles, x range: {min(x_vals)}-{max(x_vals)}")
     
     # Untuk setiap kolom, sort berdasarkan Y (atas ke bawah)
     # dan group per baris (5 bubble = 1 soal)
@@ -325,7 +363,7 @@ def organize_bubbles_into_columns(bubbles):
         rows = []
         skipped_rows = 0  # Counter untuk baris yang diskip
         current_row = [col_bubbles[0]] if col_bubbles else []
-        y_tolerance = 15
+        y_tolerance = 20  # Increased tolerance for phone photos
         
         for i in range(1, len(col_bubbles)):
             bubble = col_bubbles[i]
